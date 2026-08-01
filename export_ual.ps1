@@ -1,299 +1,505 @@
 <#
 .SYNOPSIS
-Eksporter aktiviteter fra Unified Audit Log (UAL) til CSV for et gitt tidsrom.
+Exports the Unified Audit Log (UAL) for one or more users via the Microsoft Purview
+Audit Search Graph API, and seals the export for use as digital evidence in a
+suspected account-compromise investigation.
 
 .DESCRIPTION
-Bruker Search-UnifiedAuditLog i tidsintervaller (default 12 timer) for å hente ut
-hendelser for en gitt periode. Scriptet er ment brukt ad-hoc ved hendelser/
-undersøkelser, ikke som en kontinuerlig innsamler.
+Uses the Graph audit query API, which runs the search asynchronously on the backend.
+It is more reliable than the Search-UnifiedAuditLog cmdlet and returns beyond that
+cmdlet's 50,000-record limit. Flow: create a query, poll until status = succeeded,
+then retrieve all records with paging.
 
-DATOFORMAT
-Anbefalt format er: YYYY-MM-DD (åååå-mm-dd), f.eks.:
-- 2025-01-01
-- 2025-11-18
+Authentication goes through the Microsoft Graph PowerShell SDK (Connect-MgGraph), so
+you do NOT need to register your own Entra app to get started:
 
-PowerShell godtar også andre formater så lenge de kan parses som [datetime],
-men YYYY-MM-DD er det tryggeste og mest entydige.
+  Interactive (default): sign in with username / password / MFA in the browser. Uses
+      Microsoft's pre-consented "Microsoft Graph Command Line Tools" app.
+  App-only (optional): certificate + your own app registration, for automated use
+      in a platform. Enabled by supplying -ClientId together with a certificate.
 
-FORUTSETNINGER
-- ExchangeOnlineManagement-modulen må være installert:
-    Install-Module ExchangeOnlineManagement -Scope CurrentUser
-- Brukeren som kjører scriptet må ha rettigheter til Unified Audit Log.
+Large date ranges are handled automatically. The audit query API enforces an upper
+bound per query (typically 180 days). If the requested range exceeds -MaxQueryDays,
+the script splits it into chunks under the hood and still delivers a single combined
+dataset for the whole period. So a full year of UAL retrieval "just works".
 
-EKSEMPLER
-# Alle brukere, hele perioden
-.\export-ual.ps1 -StartDate "2025-01-01" -EndDate "2025-01-31" -AdminUPN "admin@contoso.com"
+The script writes to a dedicated run folder that never overwrites anything:
+  records.jsonl   raw auditLogRecord objects, one per line, auditData intact (primary evidence)
+  records.csv     derived, de-duplicated and sorted by createdDateTime (timeline)
+  manifest.json   provenance + metadata
+  SHA256SUMS.txt  seal (SHA-256 of the evidence files)
+  <run>.log       run log in UTC
 
-# Kun én bruker
-.\export-ual.ps1 -StartDate "2025-01-01" -EndDate "2025-01-31" -UserIds "bruker@tenant.no"
+.NOTES
+Requirements:
+  - PowerShell 7 or later.
+  - The Microsoft.Graph.Authentication module:
+        Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
+  - A role with read access to the audit log (Global Administrator, Compliance
+    Administrator, or a role group holding View-Only Audit Logs).
+  - The first interactive run in a tenant may require admin consent for the
+    admin-restricted delegated scope AuditLogsQuery.Read.All.
 
-# Flere brukere
-.\export-ual.ps1 -StartDate "2025-01-01" -EndDate "2025-01-31" -UserIds "bruker1@tenant.no","bruker2@tenant.no"
+API version: Microsoft moved the AuditLogQuery API from v1.0 back to beta in April
+2025. The default is therefore 'beta'. Switch with -GraphApiVersion when v1.0 is
+republished. The schema is identical on both.
+
+Author:  (fill in)
+Version: 1.2.0
+License: (fill in, e.g. MIT)
+
+.EXAMPLE
+# Interactive sign-in with MFA, one user, one period
+.\export-ual-graph.ps1 -StartDate "2025-07-01" -EndDate "2025-07-31" -UserIds "user@tenant.com"
+
+.EXAMPLE
+# Full year. The range is auto-split under the hood and delivered as one dataset.
+.\export-ual-graph.ps1 -StartDate "2025-08-01" -EndDate "2026-08-01" -UserIds "user@tenant.com"
+
+.EXAMPLE
+# Filter on persistence-relevant operations
+.\export-ual-graph.ps1 -StartDate "2025-07-01" -EndDate "2025-07-31" `
+    -UserIds "user@tenant.com" -Operations "New-InboxRule","Set-Mailbox","Add-MailboxPermission","UserLoggedIn"
+
+.EXAMPLE
+# App-only with a certificate (for automated / platform use)
+.\export-ual-graph.ps1 -TenantId <guid> -ClientId <guid> -CertificateThumbprint <thumbprint> `
+    -StartDate "2025-07-01" -EndDate "2025-07-31" -UserIds "user@tenant.com"
 #>
 
 [CmdletBinding()]
 param(
-    # Starttid (lokal tid – anbefalt format: YYYY-MM-DD)
     [Parameter(Mandatory = $true)]
     [DateTime]$StartDate,
 
-    # Slutttid (lokal tid – anbefalt format: YYYY-MM-DD)
     [Parameter(Mandatory = $true)]
     [DateTime]$EndDate,
 
-    # Valgfri RecordType-filter (navn eller ENUM-verdi). La stå tomt for alle typer.
+    # Tenant. Optional for interactive sign-in, required for app-only.
     [Parameter(Mandatory = $false)]
-    [string]$RecordType,
+    [string]$TenantId,
 
-    # Valgfri filtrering på én eller flere brukere (UPN / e-post).
-    # Hvis tomt, hentes hendelser for alle brukere.
+    # App-only: supply ClientId + a certificate to use your own app registration.
+    # Leave empty for interactive sign-in with MFA.
     [Parameter(Mandatory = $false)]
+    [string]$ClientId,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CertificateThumbprint,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CertificatePath,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CertificatePassword,
+
+    # One or more users (UPN) to collect for. Mandatory by design: the script never
+    # collects for all users. Separate multiple with commas.
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
     [string[]]$UserIds,
 
-    # Antall minutter per intervall. Default 12 timer (720 minutter).
+    # Filter on RecordType (name). Empty = all types.
     [Parameter(Mandatory = $false)]
-    [int]$IntervalMinutes = 720,
+    [string[]]$RecordType,
 
-    # Maks antall resultater per kall (5 000 er maks for Search-UnifiedAuditLog).
+    # Filter on operations. Empty = all.
     [Parameter(Mandatory = $false)]
-    [int]$ResultSize = 5000,
+    [string[]]$Operations,
 
-    # Sti til CSV-fil. Default: .\UAL-Export-YYYYMMDD-HHMMSS.csv
+    # Free-text search across non-indexed properties.
     [Parameter(Mandatory = $false)]
-    [string]$OutputFile = $(Join-Path -Path (Get-Location) -ChildPath ("UAL-Export-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))),
+    [string]$FreeText,
 
-    # Sti til loggfil. Default: .\UAL-Export-YYYYMMDD-HHMMSS.log
+    # Filter on IP addresses.
     [Parameter(Mandatory = $false)]
-    [string]$LogFile = $(Join-Path -Path (Get-Location) -ChildPath ("UAL-Export-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))),
+    [string[]]$IPAddresses,
 
-    # Valgfri UPN som brukes til Connect-ExchangeOnline. Hvis tom, blir du bedt om å logge inn interaktivt.
+    # Graph API version: 'beta' (default) or 'v1.0'.
     [Parameter(Mandatory = $false)]
-    [string]$AdminUPN
+    [ValidateSet('beta','v1.0')]
+    [string]$GraphApiVersion = 'beta',
+
+    # Manually override chunk length (hours). 0 = automatic: the script splits by
+    # itself when the range exceeds -MaxQueryDays, otherwise a single query.
+    [Parameter(Mandatory = $false)]
+    [int]$ChunkHours = 0,
+
+    # Maximum days per query. The audit API has an upper bound (typically 180 days).
+    # Ranges above this are auto-split into chunks and merged into one dataset.
+    [Parameter(Mandatory = $false)]
+    [int]$MaxQueryDays = 180,
+
+    # Seconds between each poll of the query status.
+    [Parameter(Mandatory = $false)]
+    [int]$PollIntervalSeconds = 10,
+
+    # Maximum minutes to wait for a single query to finish.
+    [Parameter(Mandatory = $false)]
+    [int]$TimeoutMinutes = 60,
+
+    # Root folder for output. Default: current folder.
+    [Parameter(Mandatory = $false)]
+    [string]$OutputDirectory = (Get-Location).Path
 )
 
-#region Helper functions
-
-function Write-LogFile {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Message
-    )
-
-    $timestamp = [DateTime]::UtcNow.ToString("s")
-    $final = "$timestamp : $Message"
-    $final | Out-File -FilePath $LogFile -Append -Encoding UTF8
-}
-
-#endregion Helper functions
-
-#region Load module and connect to Exchange Online
-
-try {
-    Import-Module ExchangeOnlineManagement -ErrorAction Stop
-}
-catch {
-    Write-Error "ExchangeOnlineManagement-modulen er ikke installert eller kunne ikke lastes.
-Installer den med:
-    Install-Module ExchangeOnlineManagement -Scope CurrentUser
-og kjør skriptet på nytt."
-    return
-}
-
-$exoConnected = $false
-try {
-    $connectionInfo = Get-ConnectionInformation -ErrorAction SilentlyContinue
-    if ($connectionInfo -and $connectionInfo.Count -gt 0) {
-        $exoConnected = $true
-    }
-}
-catch {
-    $exoConnected = $false
-}
-
-if (-not $exoConnected) {
-    Write-Host "Kobler til Exchange Online..." -ForegroundColor Cyan
-    try {
-        if ($AdminUPN) {
-            Connect-ExchangeOnline -UserPrincipalName $AdminUPN -ShowBanner:$false
-        }
-        else {
-            Connect-ExchangeOnline -ShowBanner:$false
-        }
-        $exoConnected = $true
-    }
-    catch {
-        Write-Error "Kunne ikke koble til Exchange Online. Sjekk legitimasjon og nettverk, og prøv igjen.
-Detaljer: $_"
-        return
-    }
-}
-
-if (-not (Get-Command -Name Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) {
-    Write-Error "Cmdlet 'Search-UnifiedAuditLog' er fortsatt ikke tilgjengelig, selv etter tilkobling.
-Sjekk at ExchangeOnlineManagement er riktig installert og at du kjører i riktig PowerShell (ikke ISE)."
-    return
-}
-
-#endregion Load module and connect to Exchange Online
+$ScriptVersion = "1.2.0"
 
 #region Pre-checks
 
-if ($EndDate -le $StartDate) {
-    Write-Error "EndDate må være senere enn StartDate. Bruk format YYYY-MM-DD, f.eks. -StartDate '2025-01-01' -EndDate '2025-11-18'."
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Error "Requires PowerShell 7 or later."
     return
 }
 
-if ($ResultSize -gt 5000) {
-    Write-Warning "ResultSize kan ikke være større enn 5000. Setter ResultSize til 5000."
-    $ResultSize = 5000
+if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
+    Write-Error @"
+The Microsoft.Graph.Authentication module is missing. Install it with:
+    Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
+and run the script again.
+"@
+    return
+}
+Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
+
+if ($EndDate -le $StartDate) {
+    Write-Error "EndDate must be later than StartDate."
+    return
 }
 
-if ($IntervalMinutes -le 0) {
-    Write-Warning "IntervalMinutes må være > 0. Setter til 720 (12 timer)."
-    $IntervalMinutes = 720
+# Auth mode: app-only if ClientId + certificate are supplied, otherwise interactive.
+$useAppOnly = [bool]$ClientId -and ($CertificateThumbprint -or $CertificatePath)
+if ([bool]$ClientId -and -not ($CertificateThumbprint -or $CertificatePath)) {
+    Write-Error "App-only requires both -ClientId and a certificate (-CertificateThumbprint or -CertificatePath). For interactive sign-in, omit -ClientId."
+    return
 }
+if ($useAppOnly -and -not $TenantId) {
+    Write-Error "App-only requires -TenantId."
+    return
+}
+
+[DateTime]$startUtc = $StartDate.ToUniversalTime()
+[DateTime]$endUtc   = $EndDate.ToUniversalTime()
+
+$rangeDays = ($endUtc - $startUtc).TotalDays
+
+# Decide chunk length. A manual -ChunkHours wins. Otherwise auto-split when the range
+# exceeds the maximum, so that e.g. a full year is delivered as one combined dataset.
+if ($ChunkHours -gt 0) {
+    $chunkSpan   = [TimeSpan]::FromHours($ChunkHours)
+    $chunkReason = "manual -ChunkHours ($ChunkHours h)"
+}
+elseif ($rangeDays -gt $MaxQueryDays) {
+    $chunkSpan   = [TimeSpan]::FromDays($MaxQueryDays)
+    $chunkReason = "auto-split (range $([int]$rangeDays) days > max $MaxQueryDays)"
+}
+else {
+    $chunkSpan   = ($endUtc - $startUtc)
+    $chunkReason = "single query"
+}
+
+# Dedicated run folder that never overwrites anything.
+$runStamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$runDir   = Join-Path $OutputDirectory ("UAL-Export-{0}" -f $runStamp)
+if (Test-Path $runDir) {
+    Write-Error "Run folder already exists: $runDir"
+    return
+}
+New-Item -ItemType Directory -Path $runDir | Out-Null
+
+$LogFile   = Join-Path $runDir ("UAL-Export-{0}.log" -f $runStamp)
+$jsonlPath = Join-Path $runDir "records.jsonl"
+$csvPath   = Join-Path $runDir "records.csv"
 
 #endregion Pre-checks
 
-#region Normalize to UTC
+#region Helpers
 
-[DateTime]$start = $StartDate.ToUniversalTime()
-[DateTime]$end   = $EndDate.ToUniversalTime()
-
-#endregion Normalize to UTC
-
-#region Start
-
-$usersText = if ($UserIds -and $UserIds.Count -gt 0) { ($UserIds -join ", ") } else { "alle brukere" }
-
-Write-LogFile "BEGIN: Retrieving audit records between $start and $end, RecordType='$RecordType', Users='$usersText', PageSize=$ResultSize."
-Write-Host "Exporting Unified Audit Log from $start to $end (UTC)..." -ForegroundColor Cyan
-Write-Host "Datoformat brukt: StartDate=$StartDate, EndDate=$EndDate (lokal tid, anbefalt format: YYYY-MM-DD)" -ForegroundColor Cyan
-Write-Host "RecordType: '$RecordType' (la stå tomt for alle), Users: $usersText" -ForegroundColor Cyan
-Write-Host "Interval: $IntervalMinutes minutter, ResultSize: $ResultSize" -ForegroundColor Cyan
-Write-Host "Output CSV : $OutputFile" -ForegroundColor Cyan
-Write-Host "Log file   : $LogFile" -ForegroundColor Cyan
-""
-
-if (Test-Path -Path $OutputFile) {
-    Remove-Item -Path $OutputFile -Force
+function Write-LogFile {
+    param([Parameter(Mandatory = $true)][string]$Message)
+    $ts = [DateTime]::UtcNow.ToString("o")
+    "$ts : $Message" | Out-File -FilePath $LogFile -Append -Encoding UTF8
 }
 
-$totalCount = 0
-[DateTime]$currentStart = $start
-[DateTime]$currentEnd   = $end
-
-$totalMinutes = ($end - $start).TotalMinutes
-$totalIntervals = [Math]::Ceiling($totalMinutes / $IntervalMinutes)
-$currentIntervalNumber = 0
-$scriptStartTime = Get-Date
-
-while ($true) {
-
-    $currentEnd = $currentStart.AddMinutes($IntervalMinutes)
-    if ($currentEnd -gt $end) {
-        $currentEnd = $end
+function Get-AuthCertificate {
+    param([string]$Thumbprint, [string]$Path, [string]$Password)
+    if ($Path) {
+        if (-not (Test-Path $Path)) { throw "Certificate file not found: $Path" }
+        $pw = if ($Password) { $Password } else { "" }
+        $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
+        return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Path, $pw, $flags)
     }
-
-    if ($currentStart -eq $currentEnd) {
-        break
+    $tp = ($Thumbprint -replace '\s','').ToUpper()
+    foreach ($store in @('Cert:\CurrentUser\My','Cert:\LocalMachine\My')) {
+        $c = Get-ChildItem $store -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $tp }
+        if ($c) { return $c }
     }
+    throw "Certificate with thumbprint $tp not found in CurrentUser or LocalMachine."
+}
 
-    $currentIntervalNumber++
-
-    $percent = [Math]::Round(($currentIntervalNumber / $totalIntervals) * 100, 1)
-
-    $elapsed = (Get-Date) - $scriptStartTime
-    if ($currentIntervalNumber -gt 0 -and $elapsed.TotalSeconds -gt 0) {
-        $estimatedTotal   = ($elapsed.TotalSeconds / $currentIntervalNumber) * $totalIntervals
-        $remainingSeconds = [Math]::Max(0, $estimatedTotal - $elapsed.TotalSeconds)
-        $remainingTime    = [TimeSpan]::FromSeconds($remainingSeconds)
-    }
-    else {
-        $remainingTime = [TimeSpan]::FromSeconds(0)
-    }
-
-    $sessionId = [Guid]::NewGuid().ToString() + "_UALExport_" + (Get-Date -Format "yyyyMMddHHmmssfff")
-
-    Write-Host "-----" -ForegroundColor DarkGray
-    Write-Host "Intervall $currentIntervalNumber av $totalIntervals ($percent % fullført)" -ForegroundColor Cyan
-    Write-Host "Tid: $currentStart → $currentEnd (UTC)" -ForegroundColor Yellow
-    Write-Host ("Estimert gjenstående tid: {0:hh\:mm\:ss}" -f $remainingTime) -ForegroundColor Yellow
-    Write-Host ("Total hentet så langt: {0}" -f $totalCount) -ForegroundColor Green
-    Write-Host "SessionId: $sessionId" -ForegroundColor DarkGray
-    Write-Host ""
-
-    Write-Progress -Activity "UAL eksport" -Status "Intervall $currentIntervalNumber av $totalIntervals" -PercentComplete $percent
-
-    Write-LogFile ("INFO: Interval {0}/{1}: {2} - {3} (SessionId={4})" -f $currentIntervalNumber, $totalIntervals, $currentStart, $currentEnd, $sessionId)
-    
-    $currentCount = 0
-    $results = @()
-
-    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
-    do {
+function Invoke-GraphApi {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [string]$Method = 'GET',
+        $Body,
+        [int]$MaxRetries = 5
+    )
+    $attempt = 0
+    while ($true) {
+        $attempt++
         try {
-            $searchParams = @{
-                StartDate      = $currentStart
-                EndDate        = $currentEnd
-                SessionId      = $sessionId
-                SessionCommand = 'ReturnLargeSet'
-                ResultSize     = $ResultSize
-                ErrorAction    = 'Stop'
+            $params = @{ Uri = $Uri; Method = $Method; OutputType = 'PSObject'; ErrorAction = 'Stop' }
+            if ($Body) {
+                # Pass a hashtable, not a JSON string. The SDK serializes it itself and
+                # handles arrays correctly. A pre-serialized string gets wrapped wrongly.
+                $params.Body        = $Body
+                $params.ContentType = 'application/json'
             }
-
-            if ($RecordType -and $RecordType.Trim().Length -gt 0) {
-                $searchParams.RecordType = $RecordType
-            }
-
-            if ($UserIds -and $UserIds.Count -gt 0) {
-                $searchParams.UserIds = $UserIds
-            }
-
-            $results = Search-UnifiedAuditLog @searchParams
+            return Invoke-MgGraphRequest @params
         }
         catch {
-            Write-LogFile "ERROR: Search-UnifiedAuditLog failed for $currentStart - $currentEnd. $_"
-            Write-Warning "Search-UnifiedAuditLog feilet for intervallet $currentStart - $currentEnd. Se loggfil for detaljer."
-            break
+            $statusCode = 0
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
+
+            # Graph often puts the useful error message in ErrorDetails.Message
+            $errBody = $null
+            try { $errBody = $_.ErrorDetails.Message } catch {}
+            if (-not $errBody) { $errBody = $_.Exception.Message }
+
+            if (($statusCode -in 429,500,502,503,504) -and $attempt -le $MaxRetries) {
+                $retryAfter = 0
+                try {
+                    $ra = $_.Exception.Response.Headers.RetryAfter
+                    if ($ra -and $ra.Delta) { $retryAfter = [int]$ra.Delta.TotalSeconds }
+                } catch {}
+                if ($retryAfter -le 0) { $retryAfter = [Math]::Min(60, [int][Math]::Pow(2, $attempt)) }
+                Write-LogFile "WARN: HTTP $statusCode on $Method $Uri. Attempt $attempt/$MaxRetries, waiting $retryAfter s. $errBody"
+                Start-Sleep -Seconds $retryAfter
+                continue
+            }
+            Write-LogFile "ERROR: HTTP $statusCode on $Method $Uri. $errBody"
+            throw "HTTP $statusCode on $Method $Uri. $errBody"
         }
-
-        if (($results | Measure-Object).Count -ne 0) {
-
-            if (-not (Test-Path -Path $OutputFile)) {
-                $results | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding UTF8
-            }
-            else {
-                $results | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding UTF8 -Append
-            }
-
-            $currentTotal = $results[0].ResultCount
-            $chunkCount   = $results.Count
-            $totalCount  += $chunkCount
-            $currentCount += $chunkCount
-
-            Write-LogFile "INFO: Retrieved $currentCount audit records out of total $currentTotal for current interval."
-
-            if ($currentTotal -eq $results[$results.Count - 1].ResultIndex) {
-                Write-Host "Ferdig med intervallet ($currentCount treff)" -ForegroundColor Green
-                ""
-                break
-            }
-        }
-
-    } while (($results | Measure-Object).Count -ne 0)
-
-    $stopwatch.Stop()
-    Write-LogFile ("INFO: Interval {0}/{1} completed in {2} sec. Retrieved {3} records." -f $currentIntervalNumber, $totalIntervals, [int]$stopwatch.Elapsed.TotalSeconds, $currentCount)
-
-    $currentStart = $currentEnd
+    }
 }
 
-Write-Progress -Activity "UAL eksport" -Completed -Status "Ferdig"
+function Get-FileHashSha256 {
+    param([string]$Path)
+    (Get-FileHash -Path $Path -Algorithm SHA256).Hash
+}
 
-Write-LogFile "END: Retrieved audit records between $start and $end, RecordType='$RecordType', Users='$usersText', PageSize=$ResultSize, total count: $totalCount."
-Write-Host "Script complete. Total UAL records retrieved: $totalCount" -ForegroundColor Cyan
-Write-Host "CSV: $OutputFile" -ForegroundColor Cyan
-Write-Host "Log: $LogFile" -ForegroundColor Cyan
+#endregion Helpers
 
-#endregion Start
+#region Connect
+
+$existing = Get-MgContext -ErrorAction SilentlyContinue
+
+if ($useAppOnly) {
+    $cert = Get-AuthCertificate -Thumbprint $CertificateThumbprint -Path $CertificatePath -Password $CertificatePassword
+    if (-not ($existing -and $existing.AuthType -eq 'AppOnly' -and $existing.ClientId -eq $ClientId)) {
+        Write-Host "Connecting to Graph (app-only, certificate)..." -ForegroundColor Cyan
+        Connect-MgGraph -TenantId $TenantId -ClientId $ClientId -Certificate $cert -NoWelcome -ErrorAction Stop
+    }
+}
+else {
+    $needConnect = $true
+    if ($existing -and $existing.AuthType -eq 'Delegated' -and ($existing.Scopes -contains 'AuditLogsQuery.Read.All')) {
+        $needConnect = $false
+    }
+    if ($needConnect) {
+        Write-Host "Connecting to Graph (interactive, MFA in browser)..." -ForegroundColor Cyan
+        $connectParams = @{ Scopes = 'AuditLogsQuery.Read.All'; NoWelcome = $true; ErrorAction = 'Stop' }
+        if ($TenantId) { $connectParams.TenantId = $TenantId }
+        Connect-MgGraph @connectParams
+    }
+}
+
+$ctx = Get-MgContext -ErrorAction Stop
+$authIdentity = if ($ctx.Account) { $ctx.Account } elseif ($ctx.ClientId) { "app:$($ctx.ClientId)" } else { "unknown" }
+Write-Host "Connected as: $authIdentity (AuthType: $($ctx.AuthType), Tenant: $($ctx.TenantId))" -ForegroundColor Green
+
+#endregion Connect
+
+#region Query function
+
+function Invoke-AuditQuery {
+    param([DateTime]$RangeStart, [DateTime]$RangeEnd)
+
+    $base = "https://graph.microsoft.com/$GraphApiVersion/security/auditLog/queries"
+
+    $body = [ordered]@{
+        displayName         = "UAL-Export-$runStamp"
+        filterStartDateTime = $RangeStart.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+        filterEndDateTime   = $RangeEnd.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+    }
+    if ($UserIds)     { $body.userPrincipalNameFilters = @($UserIds) }
+    if ($RecordType)  { $body.recordTypeFilters        = @($RecordType) }
+    if ($Operations)  { $body.operationFilters         = @($Operations) }
+    if ($FreeText)    { $body.keywordFilter            = $FreeText }
+    if ($IPAddresses) { $body.ipAddressFilters         = @($IPAddresses) }
+
+    $created = Invoke-GraphApi -Uri $base -Method POST -Body $body
+    $queryId = $created.id
+    Write-LogFile "INFO: Created query $queryId for $($RangeStart.ToString('o')) - $($RangeEnd.ToString('o'))."
+    Write-Host "  Query created: $queryId" -ForegroundColor DarkGray
+
+    # Poll until done
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $status = $null
+    do {
+        Start-Sleep -Seconds $PollIntervalSeconds
+        $status = Invoke-GraphApi -Uri "$base/$queryId" -Method GET
+        Write-Host "  Status: $($status.status)" -ForegroundColor DarkGray
+        if ((Get-Date) -gt $deadline) {
+            throw "Timed out after $TimeoutMinutes min waiting for query $queryId (last status: $($status.status))."
+        }
+    } while ($status.status -in 'notStarted','running')
+
+    if ($status.status -ne 'succeeded') {
+        throw "Query $queryId ended with status $($status.status)."
+    }
+
+    # Retrieve records with paging
+    $records = [System.Collections.Generic.List[object]]::new()
+    $uri = "$base/$queryId/records?`$top=999"
+    do {
+        $page = Invoke-GraphApi -Uri $uri -Method GET
+        if ($page.value) { foreach ($r in $page.value) { $records.Add($r) } }
+        $uri = $page.'@odata.nextLink'
+        Write-Host "  Retrieved $($records.Count) records..." -ForegroundColor DarkGray
+    } while ($uri)
+
+    Write-LogFile "INFO: Query $queryId done. Retrieved $($records.Count) records."
+    return $records
+}
+
+#endregion Query function
+
+#region Run
+
+$usersText = ($UserIds -join ", ")
+
+Write-Host "Purview Audit Search Graph API export" -ForegroundColor Cyan
+Write-Host "Period (UTC): $($startUtc.ToString('o')) - $($endUtc.ToString('o'))" -ForegroundColor Cyan
+Write-Host "Users       : $usersText" -ForegroundColor Cyan
+Write-Host "API version : $GraphApiVersion" -ForegroundColor Cyan
+Write-Host "Auth        : $($ctx.AuthType)" -ForegroundColor Cyan
+Write-Host "Chunking    : $chunkReason" -ForegroundColor Cyan
+Write-Host "Run folder  : $runDir" -ForegroundColor Cyan
+Write-Host ""
+
+Write-LogFile "BEGIN: export-ual-graph.ps1 v$ScriptVersion. Period $($startUtc.ToString('o')) - $($endUtc.ToString('o')), users='$usersText', API=$GraphApiVersion, auth=$($ctx.AuthType), identity=$authIdentity, chunking='$chunkReason'."
+
+$all        = [System.Collections.Generic.List[object]]::new()
+$gaps       = [System.Collections.Generic.List[string]]::new()
+$chunkCount = 0
+
+# One unified loop. When splitting is not needed, a single chunk covers the whole period.
+$cursor = $startUtc
+while ($cursor -lt $endUtc) {
+    $chunkEnd = $cursor.Add($chunkSpan)
+    if ($chunkEnd -gt $endUtc) { $chunkEnd = $endUtc }
+    $chunkCount++
+    Write-Host "Chunk $chunkCount : $($cursor.ToString('o')) - $($chunkEnd.ToString('o'))" -ForegroundColor Yellow
+    try {
+        $recs = Invoke-AuditQuery -RangeStart $cursor -RangeEnd $chunkEnd
+        foreach ($r in $recs) { $all.Add($r) }
+    }
+    catch {
+        $gapMsg = "$($cursor.ToString('o')) - $($chunkEnd.ToString('o')) : $($_.Exception.Message)"
+        $gaps.Add($gapMsg)
+        Write-LogFile "GAP: $gapMsg"
+        Write-Warning "Chunk $chunkCount failed, recorded as a gap. $($_.Exception.Message)"
+    }
+    $cursor = $chunkEnd
+}
+
+# De-duplicate on id (keep records without an id)
+$withId    = $all | Where-Object { $_.id }
+$withoutId = @($all | Where-Object { -not $_.id })
+$unique    = @($withId | Sort-Object id -Unique) + $withoutId
+
+Write-Host ""
+Write-Host "Total retrieved: $($all.Count). Unique after dedup: $($unique.Count)." -ForegroundColor Green
+
+# Write raw JSONL (primary evidence)
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$sw = [System.IO.StreamWriter]::new($jsonlPath, $false, $utf8NoBom)
+try {
+    foreach ($r in $unique) {
+        $sw.WriteLine(($r | ConvertTo-Json -Depth 25 -Compress))
+    }
+}
+finally {
+    $sw.Close()
+}
+
+# Write derived CSV, sorted by createdDateTime
+if ($unique.Count -gt 0) {
+    $unique |
+        Sort-Object { try { [datetime]$_.createdDateTime } catch { [datetime]::MinValue } } |
+        Select-Object `
+            createdDateTime, userPrincipalName, operation, auditLogRecordType, service, `
+            clientIp, objectId, id, `
+            @{ Name = 'auditData'; Expression = { if ($_.auditData) { $_.auditData | ConvertTo-Json -Depth 25 -Compress } else { $null } } } |
+        Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+}
+else {
+    "" | Out-File -FilePath $csvPath -Encoding UTF8
+}
+
+Write-LogFile "INFO: Wrote $($unique.Count) records to records.jsonl and records.csv."
+Write-LogFile "END: Done. Gaps recorded: $($gaps.Count)."
+
+# Manifest with provenance
+$manifest = [ordered]@{
+    tool               = "export-ual-graph.ps1"
+    toolVersion        = $ScriptVersion
+    generatedUtc       = [DateTime]::UtcNow.ToString("o")
+    operator           = $authIdentity
+    hostName           = $env:COMPUTERNAME
+    powerShellVersion  = $PSVersionTable.PSVersion.ToString()
+    tenantId           = $ctx.TenantId
+    authType           = $ctx.AuthType
+    clientId           = $ctx.ClientId
+    graphEndpoint      = "https://graph.microsoft.com/$GraphApiVersion/security/auditLog/queries"
+    query              = [ordered]@{
+        startUtc                 = $startUtc.ToString("o")
+        endUtc                   = $endUtc.ToString("o")
+        userPrincipalNameFilters = $UserIds
+        recordTypeFilters        = $RecordType
+        operationFilters         = $Operations
+        keywordFilter            = $FreeText
+        ipAddressFilters         = $IPAddresses
+        chunkHours               = $ChunkHours
+        maxQueryDays             = $MaxQueryDays
+        chunkStrategy            = $chunkReason
+        chunkCount               = $chunkCount
+    }
+    rawRecordCount     = $all.Count
+    uniqueRecordCount  = $unique.Count
+    gaps               = $gaps
+}
+$manifestPath = Join-Path $runDir "manifest.json"
+$manifest | ConvertTo-Json -Depth 12 | Out-File -FilePath $manifestPath -Encoding UTF8
+
+# Seal: SHA-256 of the evidence files. SHA256SUMS.txt is the seal and is not hashed itself.
+$sealTargets = @($jsonlPath, $csvPath, $manifestPath, $LogFile)
+$sumsPath = Join-Path $runDir "SHA256SUMS.txt"
+$sumsLines = foreach ($f in $sealTargets) {
+    if (Test-Path $f) { "{0}  {1}" -f (Get-FileHashSha256 $f), (Split-Path $f -Leaf) }
+}
+$sumsLines | Out-File -FilePath $sumsPath -Encoding UTF8
+
+Write-Host ""
+Write-Host "Done." -ForegroundColor Cyan
+Write-Host "Folder    : $runDir" -ForegroundColor Cyan
+Write-Host "JSONL     : records.jsonl ($($unique.Count) records, primary evidence)" -ForegroundColor Cyan
+Write-Host "CSV       : records.csv (sorted timeline)" -ForegroundColor Cyan
+Write-Host "Manifest  : manifest.json" -ForegroundColor Cyan
+Write-Host "Seal      : SHA256SUMS.txt" -ForegroundColor Cyan
+if ($gaps.Count -gt 0) {
+    Write-Host "WARNING   : $($gaps.Count) gap(s) recorded. See manifest.json and the log." -ForegroundColor Red
+}
+
+#endregion Run
