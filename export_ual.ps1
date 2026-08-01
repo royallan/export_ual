@@ -44,10 +44,6 @@ API version: Microsoft moved the AuditLogQuery API from v1.0 back to beta in Apr
 2025. The default is therefore 'beta'. Switch with -GraphApiVersion when v1.0 is
 republished. The schema is identical on both.
 
-Author:  (fill in)
-Version: 1.2.0
-License: (fill in, e.g. MIT)
-
 .EXAMPLE
 # Interactive sign-in with MFA, one user, one period
 .\export-ual-graph.ps1 -StartDate "2025-07-01" -EndDate "2025-07-31" -UserIds "user@tenant.com"
